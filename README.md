@@ -4,9 +4,15 @@ A small, free Windows app for tracking how long you spend on each ticket and wha
 
 ## Features
 
-- **Time a ticket:** enter a ticket name and your hourly rate, then start, pause and save. The clock shows the time and what you've earned as it runs.
-- **Log with totals:** every saved session is listed, with totals for this week (Sunday to Saturday) and for everything. Export it all to CSV.
-- **Continue where you left off:** double-click a logged entry to keep timing it from its saved time. Saving updates that entry. Or right-click it and choose **Start new session** to start a fresh clock with the same ticket and rate.
+- **Time a ticket:** pick a ticket tag and your hourly rate, then start, pause and save. The clock shows the time and what you've earned as it runs.
+- **Ticket tags:** choose a ticket from a searchable list, or type a new name to create it. Each tag gets its own color, picked so no two tags look alike, and remembers the rate it was last billed at.
+- **List or calendar:** see your saved time as a list, or switch to the calendar:
+  - **Day:** a 24-hour clock ring showing when you worked, colored by tag, with time per tag and each session.
+  - **Week:** a time grid with a colored block for each stretch of work, Sunday to Saturday.
+  - **Month:** a heat map where busier days are tinted stronger, with a strip of tag colors on each day and a total for each week.
+- **Totals:** time and earnings for the day, the week (Sunday to Saturday), the calendar month and all time. In the calendar they follow the day you select.
+- **Export** everything to CSV.
+- **Continue where you left off:** double-click a logged entry (in the list or the calendar) to keep timing it from its saved time. Saving updates that entry. Or right-click it and choose **Start new session** to start a fresh clock with the same ticket and rate.
 - **Set time:** forgot to start the timer? Enter when you actually started (`9:15 am`) or how long you've already worked (`1h 30m`).
 - **Mini widget:** a small floating card with the live timer and play/pause and save buttons. Drag it anywhere and keep it on top.
 - **Tray icon:** hover to see the running time, or use its menu to start, pause or save.

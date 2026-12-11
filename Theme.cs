@@ -71,6 +71,53 @@ public static class Theme
         return path;
     }
 
+    /// <summary>Draws a right-click or drop-down menu in the current theme's colors.</summary>
+    public static void StyleMenu(ToolStrip menu)
+    {
+        var p = Current;
+        menu.Renderer = new MenuRenderer(p);
+        menu.BackColor = p.Surface;
+        menu.ForeColor = p.OnSurface;
+        foreach (ToolStripItem item in menu.Items) item.ForeColor = p.OnSurface;
+    }
+
+    sealed class MenuRenderer(Palette p) : ToolStripProfessionalRenderer(new MenuColors(p))
+    {
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = e.Item.Enabled ? p.OnSurface : Blend(p.OnSurface, p.Surface, 0.5);
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = p.Muted;
+            base.OnRenderArrow(e);
+        }
+    }
+
+    sealed class MenuColors(Palette p) : ProfessionalColorTable
+    {
+        Color Hover => Blend(p.Primary, p.Surface, p.IsDark ? 0.2 : 0.12);
+        public override Color ToolStripDropDownBackground => p.Surface;
+        public override Color ImageMarginGradientBegin => p.Surface;
+        public override Color ImageMarginGradientMiddle => p.Surface;
+        public override Color ImageMarginGradientEnd => p.Surface;
+        public override Color MenuBorder => p.OutlineVariant;
+        public override Color MenuItemBorder => Hover;
+        public override Color MenuItemSelected => Hover;
+        public override Color MenuItemSelectedGradientBegin => Hover;
+        public override Color MenuItemSelectedGradientEnd => Hover;
+        public override Color MenuItemPressedGradientBegin => Hover;
+        public override Color MenuItemPressedGradientEnd => Hover;
+        public override Color SeparatorDark => p.OutlineVariant;
+        public override Color SeparatorLight => p.Surface;
+        public override Color CheckBackground => p.SecondaryContainer;
+        public override Color CheckSelectedBackground => p.SecondaryContainer;
+        public override Color CheckPressedBackground => p.SecondaryContainer;
+        public override Color ButtonSelectedBorder => Hover;
+    }
+
     // ---- Native bits: title bar and Windows-drawn parts (scrollbars, list header) ----
 
     [DllImport("dwmapi.dll")]

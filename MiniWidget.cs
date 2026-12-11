@@ -135,6 +135,7 @@ public class MiniWidget : Form
         foreach (var panel in Controls.OfType<Control>().SelectMany(Descendants).Prepend(this))
             if (panel is Panel) panel.BackColor = p.Surface;
         ticketLabel.ForeColor = p.Muted;
+        if (ContextMenuStrip != null) Theme.StyleMenu(ContextMenuStrip);
         earnedLabel.ForeColor = p.Success;
         Theme.ApplyPopupChrome(this, p);
         Invalidate(true);

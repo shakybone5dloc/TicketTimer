@@ -13,6 +13,9 @@ public class MainForm : Form
     DateTime? sessionStarted;
     TimeEntry? continuing;            // the logged entry being resumed, if any
     TimeSpan baseTime;                // time already on the clock before the stopwatch (resumed entry or "Set time")
+    readonly List<Segment> runSegments = new(); // when the clock ran this session
+    DateTime? runStart;                         // start of the run in progress
+    int lastSecond = -1;
 
     /// <summary>Time shown on the clock: the starting amount plus the time counted now.</summary>
     TimeSpan Elapsed => baseTime + stopwatch.Elapsed;
@@ -27,7 +30,7 @@ public class MainForm : Form
         }
     }
 
-    readonly TextBox ticketBox = new() { PlaceholderText = "e.g. JIRA-1234 Fix login bug" };
+    readonly TagPicker tagPicker;
     readonly TextBox rateBox = new() { TextAlign = HorizontalAlignment.Right };
     readonly OutlinedField ticketField;
     readonly OutlinedField rateField;
@@ -45,12 +48,18 @@ public class MainForm : Form
     readonly RoundButton saveButton = new() { Text = "Stop && Save", Height = 44, Dock = DockStyle.Fill, Kind = ButtonKind.Tonal, Enabled = false };
     readonly RoundButton discardButton = new() { Text = "Discard", Height = 44, Dock = DockStyle.Fill, Kind = ButtonKind.Outlined, Enabled = false };
     readonly ThemedListView log = new() { Dock = DockStyle.Fill, FillColumn = 1 };
-    readonly Label logHeader = new()
-    {
-        Text = "Logged time  ·  double-click a row to continue it, right-click to start a new session",
-        AutoSize = true, Margin = new Padding(3, 14, 3, 6)
-    };
-    readonly Label totalsLabel = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+    readonly CalendarView calendar = new() { Dock = DockStyle.Fill, Visible = false };
+    readonly Dictionary<string, RoundButton> viewButtons = new();
+    readonly Dictionary<CalendarMode, RoundButton> modeButtons = new();
+    readonly FlowLayoutPanel listTools = new() { AutoSize = true, WrapContents = false, Margin = Padding.Empty, Anchor = AnchorStyles.Right };
+    readonly FlowLayoutPanel calendarTools = new() { AutoSize = true, WrapContents = false, Margin = Padding.Empty, Anchor = AnchorStyles.Right };
+    readonly StatChip dayChip = new() { Dock = DockStyle.Fill, Height = 52, Margin = new Padding(0, 0, 6, 0) };
+    readonly StatChip weekChip = new() { Dock = DockStyle.Fill, Height = 52, Margin = new Padding(0, 0, 6, 0) };
+    readonly StatChip monthChip = new() { Dock = DockStyle.Fill, Height = 52, Margin = new Padding(0, 0, 6, 0) };
+    readonly StatChip allChip = new() { Dock = DockStyle.Fill, Height = 52, Margin = Padding.Empty, Title = "All time" };
+    ContextMenuStrip entryMenu = null!;
+    List<TimeEntry> menuTargets = new();
+    bool menuFromCalendar;
     readonly RoundButton onTopButton = new() { Text = "Keep on top", AutoSize = true, Kind = ButtonKind.Outlined };
     readonly Dictionary<string, RoundButton> themeButtons = new();
     readonly RoundButton setTimeButton = new() { Text = "Set time…", AutoSize = true, Kind = ButtonKind.Text };
@@ -67,28 +76,44 @@ public class MainForm : Form
     {
         Text = "Ticket Timer";
         Font = new Font("Segoe UI", 10);
-        ClientSize = new Size(660, 660);
-        MinimumSize = new Size(520, 540);
+        ClientSize = new Size(720, 800);
+        MinimumSize = new Size(640, 720);
         StartPosition = FormStartPosition.CenterScreen;
         using (var iconStream = typeof(MainForm).Assembly.GetManifestResourceStream("TicketTimer.app.ico"))
             if (iconStream != null) Icon = new Icon(iconStream);
 
         Theme.Current = Theme.Resolve(store.ThemeMode);
-        ticketField = new OutlinedField("Ticket", ticketBox) { Anchor = AnchorStyles.Left | AnchorStyles.Right };
+        tagPicker = new TagPicker(store);
+        ticketField = new OutlinedField("Ticket", tagPicker) { Anchor = AnchorStyles.Left | AnchorStyles.Right };
         rateField = new OutlinedField("Rate ($/hr)", rateBox) { Anchor = AnchorStyles.Left | AnchorStyles.Right };
 
         BuildLayout();
 
-        ticketBox.Text = store.LastTicket;
+        tagPicker.Value = store.LastTicket;
         rateBox.Text = store.LastRate.ToString("0.00");
 
-        tick.Tick += (_, _) => RefreshTimer();
+        tick.Tick += (_, _) =>
+        {
+            RefreshTimer();
+            if (DateTime.Now.Second == lastSecond) return; // totals and calendar: once a second is plenty
+            lastSecond = DateTime.Now.Second;
+            RefreshTotals();
+            if (calendar.Visible) calendar.Invalidate();
+        };
         startButton.Click += (_, _) => ToggleRunning();
         saveButton.Click += (_, _) => SaveSession();
         discardButton.Click += (_, _) => DiscardSession();
         rateBox.TextChanged += (_, _) => RefreshTimer();
         rateBox.Leave += (_, _) => { if (TryGetRate(out var r)) rateBox.Text = r.ToString("0.00"); };
-        ticketBox.TextChanged += (_, _) => RefreshTimer();
+        tagPicker.ValueChanged += () =>
+        {
+            // Picking a tag fills in the rate it was last billed at
+            if (store.FindTag(tagPicker.Value)?.Rate is { } rate) rateBox.Text = rate.ToString("0.00");
+            RefreshTimer();
+            RefreshTotals();
+            calendar.Invalidate();
+        };
+        tagPicker.TagsChanged += () => { Persist(); log.Invalidate(); calendar.Invalidate(); tagPicker.Invalidate(); };
         onTopButton.Click += (_, _) =>
         {
             TopMost = !TopMost;
@@ -96,13 +121,24 @@ public class MainForm : Form
         };
         log.DoubleClick += (_, _) => ContinueSelected();
         log.KeyDown += (_, e) => { if (e.KeyCode == Keys.Delete) DeleteSelected(); };
-        log.ContextMenuStrip = BuildLogMenu();
-        Activated += (_, _) => RefreshTotals(); // a new week may have started while the app was open
+        log.CellMarker = (item, column) => column == 1 && item.Tag is TimeEntry e ? store.ColorOf(e.Ticket) : null;
+        entryMenu = BuildEntryMenu();
+        log.ContextMenuStrip = entryMenu;
+        new ToolTip().SetToolTip(log, "Double-click a row to continue it. Right-click for more.");
+        calendar.Source = CalendarBlocks;
+        calendar.TagColor = store.ColorOf;
+        calendar.FocusChanged += RefreshTotals;
+        calendar.ModeChanged += () => { store.CalendarMode = calendar.Mode.ToString(); UpdateViewButtons(); Persist(); };
+        calendar.EntryActivated += ContinueEntry;
+        calendar.EntryMenuRequested += (entry, at) => { menuTargets = new() { entry }; menuFromCalendar = true; entryMenu.Show(at); };
+        if (Enum.TryParse<CalendarMode>(store.CalendarMode, out var calendarMode)) calendar.Mode = calendarMode;
+        Activated += (_, _) => RefreshTotals(); // a new day or week may have started while the app was open
         SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
         widgetButton.Click += (_, _) => ToggleWidget();
         setTimeButton.Click += (_, _) => SetTime();
         BuildTray();
 
+        ShowView(store.View);
         ApplyTheme();
         RefreshLog();
         RefreshTimer();
@@ -116,9 +152,9 @@ public class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 80));  // time
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));  // earned
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // buttons
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // log header
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));  // log
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // footer
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // List / Calendar bar
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));  // log or calendar
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // day / week / month totals
 
         // Top bar: keep-on-top toggle and the System / Light / Dark switch
         var themeSwitch = new FlowLayoutPanel { AutoSize = true, Anchor = AnchorStyles.Right, WrapContents = false, Margin = Padding.Empty };
@@ -163,19 +199,68 @@ public class MainForm : Form
         log.Columns.Add("Earned", 86, HorizontalAlignment.Right);
         var logCard = new Card { Dock = DockStyle.Fill };
         logCard.Controls.Add(log);
+        logCard.Controls.Add(calendar);
 
-        var deleteButton = new RoundButton { Text = "Delete", AutoSize = true, Kind = ButtonKind.Text };
+        // View bar: List | Calendar on the left; the tools for the current view on the right
+        var viewSwitch = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty, Anchor = AnchorStyles.Left };
+        foreach (var view in new[] { "List", "Calendar" })
+        {
+            var button = new RoundButton { Text = view, AutoSize = true, Margin = new Padding(0, 0, 2, 0) };
+            button.Click += (_, _) => ShowView(view);
+            viewButtons[view] = button;
+            viewSwitch.Controls.Add(button);
+        }
+        var deleteButton = new RoundButton { Text = "Delete", AutoSize = true, Kind = ButtonKind.Text, Margin = new Padding(0, 0, 4, 0) };
         deleteButton.Click += (_, _) => DeleteSelected();
-        var exportButton = new RoundButton { Text = "Export CSV…", AutoSize = true, Kind = ButtonKind.Outlined };
+        var exportButton = new RoundButton { Text = "Export CSV…", AutoSize = true, Kind = ButtonKind.Outlined, Margin = Padding.Empty };
         exportButton.Click += (_, _) => ExportCsv();
+        listTools.Controls.Add(deleteButton);
+        listTools.Controls.Add(exportButton);
 
-        var footer = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, Margin = new Padding(0, 8, 0, 0) };
-        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        footer.Controls.Add(totalsLabel, 0, 0);
-        footer.Controls.Add(deleteButton, 1, 0);
-        footer.Controls.Add(exportButton, 2, 0);
+        foreach (var mode in new[] { CalendarMode.Day, CalendarMode.Week, CalendarMode.Month })
+        {
+            var button = new RoundButton { Text = mode.ToString(), AutoSize = true, Margin = new Padding(0, 0, 2, 0) };
+            button.Click += (_, _) => { calendar.Mode = mode; calendar.Focus(); };
+            modeButtons[mode] = button;
+            calendarTools.Controls.Add(button);
+        }
+        RoundButton NavButton(string glyph, string tip, Action click)
+        {
+            var b = new RoundButton
+            {
+                Text = glyph, Kind = ButtonKind.Text, Size = new Size(38, 36), AutoSize = false,
+                Font = new Font("Segoe MDL2 Assets", 9), Margin = new Padding(2, 0, 0, 0)
+            };
+            b.Click += (_, _) => click();
+            new ToolTip().SetToolTip(b, tip);
+            return b;
+        }
+        var todayButton = new RoundButton { Text = "Today", AutoSize = true, Kind = ButtonKind.Outlined, Margin = new Padding(2, 0, 0, 0) };
+        todayButton.Click += (_, _) => calendar.FocusDate = DateTime.Today;
+        calendarTools.Controls.Add(NavButton("", "Previous (Page Up)", () => calendar.Step(-1)));
+        calendarTools.Controls.Add(todayButton);
+        calendarTools.Controls.Add(NavButton("", "Next (Page Down)", () => calendar.Step(1)));
+
+        var viewBar = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, Margin = new Padding(0, 12, 0, 6) };
+        viewBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        viewBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        viewBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        viewBar.Controls.Add(viewSwitch, 0, 0);
+        var tools = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty, Anchor = AnchorStyles.Right };
+        tools.Controls.Add(listTools);
+        tools.Controls.Add(calendarTools);
+        viewBar.Controls.Add(tools, 2, 0);
+
+        // Totals for the day, the week (Sunday to Saturday), the month, and everything
+        var footer = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4, Margin = new Padding(0, 8, 0, 0) };
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 26));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 26));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 26));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22));
+        footer.Controls.Add(dayChip, 0, 0);
+        footer.Controls.Add(weekChip, 1, 0);
+        footer.Controls.Add(monthChip, 2, 0);
+        footer.Controls.Add(allChip, 3, 0);
 
         root.Controls.Add(topBar, 0, 0);
         root.Controls.Add(inputs, 0, 1);
@@ -194,7 +279,7 @@ public class MainForm : Form
         earnedRow.Controls.Add(setTimeButton, 2, 0);
         root.Controls.Add(earnedRow, 0, 3);
         root.Controls.Add(buttons, 0, 4);
-        root.Controls.Add(logHeader, 0, 5);
+        root.Controls.Add(viewBar, 0, 5);
         root.Controls.Add(logCard, 0, 6);
         root.Controls.Add(footer, 0, 7);
         Controls.Add(root);
@@ -223,7 +308,6 @@ public class MainForm : Form
         BackColor = p.Background;
         ForeColor = p.OnSurface;
         ApplyColors(this, p);
-        logHeader.ForeColor = p.Muted;
         earnedLabel.ForeColor = p.Success;
         foreach (var (mode, button) in themeButtons)
             button.Kind = mode == store.ThemeMode ? ButtonKind.Tonal : ButtonKind.Text;
@@ -231,6 +315,8 @@ public class MainForm : Form
 
         Theme.ApplyTitleBar(this, p);
         Theme.ApplyNativeTheme(log, p);
+        Theme.StyleMenu(entryMenu);
+        if (tray.ContextMenuStrip != null) Theme.StyleMenu(tray.ContextMenuStrip);
         widget?.ApplyTheme();
         RefreshTimer();
         Invalidate(true);
@@ -243,6 +329,8 @@ public class MainForm : Form
             switch (c)
             {
                 case ListView list: list.BackColor = p.Surface; list.ForeColor = p.OnSurface; break;
+                case CalendarView cal: cal.BackColor = p.Surface; break;
+                case TagPicker picker: picker.BackColor = p.Background; picker.ForeColor = p.OnSurface; break;
                 case TextBox box: box.BackColor = p.Background; box.ForeColor = p.OnSurface; break;
                 case Label label: label.ForeColor = p.OnSurface; break;
                 case Panel panel: panel.BackColor = p.Background; break;
@@ -267,10 +355,11 @@ public class MainForm : Form
 
     bool CheckInputs()
     {
-        if (string.IsNullOrWhiteSpace(ticketBox.Text))
+        if (string.IsNullOrWhiteSpace(tagPicker.Value))
         {
-            MessageBox.Show("Give the ticket a name first.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
-            ticketBox.Focus();
+            MessageBox.Show("Choose a ticket tag first, or create a new one.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            tagPicker.Focus();
+            tagPicker.OpenList();
             return false;
         }
         if (!TryGetRate(out _))
@@ -284,43 +373,112 @@ public class MainForm : Form
 
     void ToggleRunning()
     {
-        if (stopwatch.IsRunning)
-        {
-            stopwatch.Stop();
-            tick.Stop();
-        }
+        if (stopwatch.IsRunning) StopClock();
         else
         {
             if (!CheckInputs()) return;
             sessionStarted ??= DateTime.Now;
-            stopwatch.Start();
-            tick.Start();
+            StartClock();
         }
         RefreshTimer();
+        RefreshTotals();
+        calendar.Invalidate();
+    }
+
+    void StartClock()
+    {
+        if (stopwatch.IsRunning) return;
+        stopwatch.Start();
+        tick.Start();
+        runStart = DateTime.Now;
+    }
+
+    void StopClock()
+    {
+        if (!stopwatch.IsRunning) return;
+        stopwatch.Stop();
+        tick.Stop();
+        if (runStart is not { } start) return;
+        var now = DateTime.Now;
+        var last = runSegments.LastOrDefault();
+        if (last != null && (start - last.End).TotalSeconds < 2) last.Seconds = (now - last.Start).TotalSeconds; // join a short blip
+        else runSegments.Add(new Segment { Start = start, Seconds = (now - start).TotalSeconds });
+        runStart = null;
+    }
+
+    /// <summary>
+    /// The real stretches of time this session covers: a resumed entry's earlier time, each run of the
+    /// clock, and any time added with "Set time…" (placed just before the first run).
+    /// </summary>
+    List<(DateTime Start, DateTime End)> SessionSpans(DateTime now)
+    {
+        var spans = continuing?.Spans().ToList() ?? new();
+        var runs = runSegments.Select(s => (s.Start, s.End)).ToList();
+        if (runStart is { } open) runs.Add((open, now));
+        var known = spans.Concat(runs).Sum(s => (s.End - s.Start).TotalSeconds);
+        var extra = Elapsed.TotalSeconds - known;
+        if (extra > 1)
+        {
+            var anchor = runs.Count > 0 ? runs[0].Start : now;
+            runs.Insert(0, (anchor.AddSeconds(-extra), anchor));
+        }
+        spans.AddRange(runs);
+        spans = spans.OrderBy(s => s.Start).ToList();
+        // The clock was set lower than the time recorded: trim from the latest stretch back
+        for (var i = spans.Count - 1; extra < -1 && i >= 0; i--)
+        {
+            var length = (spans[i].End - spans[i].Start).TotalSeconds;
+            var cut = Math.Min(length, -extra);
+            spans[i] = (spans[i].Start, spans[i].End.AddSeconds(-cut));
+            extra += cut;
+        }
+        return spans.Where(s => s.End > s.Start).ToList();
+    }
+
+    /// <summary>Every saved entry and the running timer, as blocks of real time for the calendar and totals.</summary>
+    IReadOnlyList<Block> CalendarBlocks()
+    {
+        var blocks = new List<Block>();
+        foreach (var e in store.Entries)
+        {
+            if (HasSession && ReferenceEquals(e, continuing)) continue; // shown through the live session below
+            foreach (var (s, end) in e.Spans()) blocks.Add(new Block(s, end, e.Ticket, e.HourlyRate, e, false));
+        }
+        if (HasSession)
+        {
+            TryGetRate(out var rate);
+            var tag = tagPicker.Value.Length > 0 ? tagPicker.Value : "Untitled";
+            foreach (var (s, end) in SessionSpans(DateTime.Now)) blocks.Add(new Block(s, end, tag, rate, continuing, true));
+        }
+        return blocks;
     }
 
     void SaveSession()
     {
         if (!HasSession || !CheckInputs()) return;
-        stopwatch.Stop();
+        StopClock();
         TryGetRate(out var rate);
+        var spans = SessionSpans(DateTime.Now).Select(s => new Segment { Start = s.Start, Seconds = (s.End - s.Start).TotalSeconds }).ToList();
         if (continuing != null && store.Entries.Contains(continuing))
         {
             // Resumed entry: update it in place with the new total
-            continuing.Ticket = ticketBox.Text.Trim();
+            continuing.Ticket = tagPicker.Value;
             continuing.Seconds = Math.Round(Elapsed.TotalSeconds);
             continuing.HourlyRate = rate;
+            continuing.Segments = spans;
         }
         else
         {
             store.Entries.Add(new TimeEntry
             {
-                Ticket = ticketBox.Text.Trim(),
-                Started = sessionStarted!.Value,
+                Ticket = tagPicker.Value,
+                Started = spans.Count > 0 && spans[0].Start < sessionStarted!.Value ? spans[0].Start : sessionStarted!.Value,
                 Seconds = Math.Round(Elapsed.TotalSeconds),
-                HourlyRate = rate
+                HourlyRate = rate,
+                Segments = spans
             });
         }
+        store.GetOrCreateTag(tagPicker.Value).Rate = rate;
         ResetSession();
         Persist();
         RefreshLog();
@@ -330,7 +488,7 @@ public class MainForm : Form
     {
         if (!HasSession) return;
         var wasRunning = stopwatch.IsRunning;
-        stopwatch.Stop();
+        StopClock();
         var question = continuing != null
             ? $"Throw away the {Format(UnsavedTime)} added since you resumed? The entry keeps its {Format(continuing.Duration)}."
             : $"Throw away {Format(Elapsed)} without saving?";
@@ -338,8 +496,10 @@ public class MainForm : Form
                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
             ResetSession();
         else if (wasRunning)
-            stopwatch.Start();
+            StartClock();
         RefreshTimer();
+        RefreshTotals();
+        calendar.Invalidate();
     }
 
     /// <summary>
@@ -354,11 +514,14 @@ public class MainForm : Form
         if (dialog.ShowDialog(owner) != DialogResult.OK) return;
 
         var start = !HasSession || stopwatch.IsRunning;
+        StopClock();
         stopwatch.Reset();
         baseTime = dialog.Elapsed;
         if (continuing == null) sessionStarted = dialog.Started; // a resumed entry keeps its original date
-        if (start) { stopwatch.Start(); tick.Start(); }
+        if (start) StartClock();
         RefreshTimer();
+        RefreshTotals();
+        calendar.Invalidate();
     }
 
     void ResetSession()
@@ -368,7 +531,11 @@ public class MainForm : Form
         sessionStarted = null;
         continuing = null;
         baseTime = TimeSpan.Zero;
+        runSegments.Clear();
+        runStart = null;
         RefreshTimer();
+        RefreshTotals();
+        calendar.Invalidate();
     }
 
     void RefreshTimer()
@@ -384,13 +551,13 @@ public class MainForm : Form
 
         startButton.Text = stopwatch.IsRunning ? "Pause" : HasSession ? "Resume" : "Start";
         saveButton.Enabled = discardButton.Enabled = HasSession;
-        Text = HasSession ? $"{Format(elapsed)} – {ticketBox.Text.Trim()} – Ticket Timer" : "Ticket Timer";
+        Text = HasSession ? $"{Format(elapsed)} – {tagPicker.Value} – Ticket Timer" : "Ticket Timer";
 
         var earned = (decimal)elapsed.TotalHours * (rateOk ? rate : 0);
-        widget?.ShowState(new WidgetState(ticketBox.Text.Trim(), elapsed, earned, stopwatch.IsRunning, HasSession));
+        widget?.ShowState(new WidgetState(tagPicker.Value, elapsed, earned, stopwatch.IsRunning, HasSession));
         trayStartItem.Text = startButton.Text;
         traySaveItem.Enabled = HasSession;
-        var tip = HasSession ? $"{Format(elapsed)} – {ticketBox.Text.Trim()}" : "Ticket Timer";
+        var tip = HasSession ? $"{Format(elapsed)} – {tagPicker.Value}" : "Ticket Timer";
         tray.Text = tip.Length > 120 ? tip[..120] : tip;
     }
 
@@ -488,26 +655,69 @@ public class MainForm : Form
         log.EndUpdate();
         log.FitColumns();
         RefreshTotals();
-    }
-
-    void RefreshTotals()
-    {
-        // The week runs Sunday through Saturday
-        var weekStart = DateTime.Today.AddDays(-(int)DateTime.Today.DayOfWeek);
-        var thisWeek = store.Entries.Where(e => e.Started >= weekStart && e.Started < weekStart.AddDays(7)).ToList();
-        totalsLabel.Text =
-            $"This week: {Format(Sum(thisWeek))} · {Money(thisWeek.Sum(e => e.Earned))}    " +
-            $"All: {Format(Sum(store.Entries))} · {Money(store.Entries.Sum(e => e.Earned))}";
+        calendar.Invalidate();
     }
 
     /// <summary>
-    /// Double-click on a log row: resume that entry. The clock starts from its saved time,
-    /// and Stop &amp; Save updates the same row instead of adding a new one.
+    /// Totals for fixed periods: the day, the week (Sunday to Saturday) and the calendar month.
+    /// In the calendar they follow the selected day; in the list they're for today. The running timer counts too.
     /// </summary>
+    void RefreshTotals()
+    {
+        var blocks = CalendarBlocks();
+        var today = DateTime.Today;
+        var day = calendar.Visible ? calendar.FocusDate : today;
+        var week = Periods.WeekStart(day);
+        var month = Periods.MonthStart(day);
+
+        void Show(StatChip chip, string title, DateTime from, DateTime to)
+        {
+            var (time, earned) = Periods.Total(blocks, from, to);
+            chip.Title = title;
+            chip.Value = Periods.Short(time);
+            chip.Detail = Periods.Money(earned);
+        }
+        Show(dayChip, day == today ? "Today" : day.ToString("ddd, MMM d"), day, day.AddDays(1));
+        Show(weekChip, week == Periods.WeekStart(today) ? "This week" : $"Week of {week:MMM d}", week, week.AddDays(7));
+        Show(monthChip, month == Periods.MonthStart(today) ? "This month" : month.ToString("MMMM yyyy"), month, month.AddMonths(1));
+        Show(allChip, "All time", DateTime.MinValue, DateTime.MaxValue);
+    }
+
+    void ShowView(string view)
+    {
+        var isCalendar = view == "Calendar";
+        store.View = isCalendar ? "Calendar" : "List";
+        SuspendLayout();
+        calendar.Visible = calendarTools.Visible = isCalendar;
+        log.Visible = listTools.Visible = !isCalendar;
+        ResumeLayout();
+        UpdateViewButtons();
+        RefreshTotals();
+        if (isCalendar) calendar.Focus();
+        Persist();
+    }
+
+    void UpdateViewButtons()
+    {
+        foreach (var (name, button) in viewButtons)
+            button.Kind = name == store.View ? ButtonKind.Tonal : ButtonKind.Text;
+        foreach (var (mode, button) in modeButtons)
+            button.Kind = mode == calendar.Mode ? ButtonKind.Tonal : ButtonKind.Text;
+    }
+
+    TimeEntry? SelectedEntry => log.SelectedItems.Count > 0 ? log.SelectedItems[0].Tag as TimeEntry : null;
+
     void ContinueSelected()
     {
-        if (log.SelectedItems.Count == 0 || log.SelectedItems[0].Tag is not TimeEntry e) return;
+        if (SelectedEntry is { } e) ContinueEntry(e);
+    }
 
+    /// <summary>
+    /// Double-click (list row or calendar block): resume that entry. The clock starts from its saved time,
+    /// and Stop &amp; Save updates the same entry instead of adding a new one.
+    /// </summary>
+    void ContinueEntry(TimeEntry e)
+    {
         if (HasSession)
         {
             if (ReferenceEquals(continuing, e))
@@ -516,7 +726,7 @@ public class MainForm : Form
                 return;
             }
             var answer = MessageBox.Show(
-                $"You're timing \"{ticketBox.Text.Trim()}\" ({Format(Elapsed)}).\n\n" +
+                $"You're timing \"{tagPicker.Value}\" ({Format(Elapsed)}).\n\n" +
                 $"Save that time and continue \"{e.Ticket}\" from {Format(e.Duration)}?",
                 Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
             if (answer != DialogResult.OK) return;
@@ -524,7 +734,7 @@ public class MainForm : Form
             if (HasSession) return; // save was blocked (bad ticket name or rate)
         }
 
-        ticketBox.Text = e.Ticket;
+        tagPicker.Value = e.Ticket;
         rateBox.Text = e.HourlyRate.ToString("0.00");
         continuing = e;
         baseTime = e.Duration;
@@ -533,23 +743,29 @@ public class MainForm : Form
         if (!stopwatch.IsRunning) ResetSession(); // couldn't start (bad input) → don't leave it half-resumed
     }
 
-    /// <summary>Right-click menu for log rows: start fresh on that ticket, continue it, or delete.</summary>
-    ContextMenuStrip BuildLogMenu()
+    /// <summary>
+    /// Right-click menu for a list row or a calendar block: start fresh on that ticket, continue it, or delete.
+    /// It acts on <see cref="menuTargets"/>: the list's selection, or the block that was clicked.
+    /// </summary>
+    ContextMenuStrip BuildEntryMenu()
     {
         var menu = new ContextMenuStrip();
-        var startNew = new ToolStripMenuItem("Start new session", null, (_, _) => StartNewFromSelected())
+        var startNew = new ToolStripMenuItem("Start new session", null, (_, _) => { if (menuTargets.Count == 1) StartNewFrom(menuTargets[0]); })
             { Font = new Font(menu.Font, FontStyle.Bold) };
-        var resume = new ToolStripMenuItem("Continue this entry", null, (_, _) => ContinueSelected());
-        var delete = new ToolStripMenuItem("Delete", null, (_, _) => DeleteSelected()) { ShortcutKeyDisplayString = "Del" };
+        var resume = new ToolStripMenuItem("Continue this entry", null, (_, _) => { if (menuTargets.Count == 1) ContinueEntry(menuTargets[0]); });
+        var delete = new ToolStripMenuItem("Delete", null, (_, _) => DeleteEntries(menuTargets)) { ShortcutKeyDisplayString = "Del" };
         menu.Items.AddRange(new ToolStripItem[] { startNew, resume, new ToolStripSeparator(), delete });
+        menu.Closed += (_, _) => menuFromCalendar = false;
         menu.Opening += (_, e) =>
         {
-            var count = log.SelectedItems.Count;
+            if (!menuFromCalendar)
+                menuTargets = log.SelectedItems.Cast<ListViewItem>().Select(i => i.Tag).OfType<TimeEntry>().ToList();
+            var count = menuTargets.Count;
             if (count == 0) { e.Cancel = true; return; } // right-click on empty space
-            var one = count == 1 && log.SelectedItems[0].Tag is TimeEntry;
-            startNew.Enabled = resume.Enabled = one;
-            startNew.Text = one ? $"Start new session for \"{Shorten(((TimeEntry)log.SelectedItems[0].Tag!).Ticket)}\"" : "Start new session";
+            startNew.Enabled = resume.Enabled = count == 1;
+            startNew.Text = count == 1 ? $"Start new session for \"{Shorten(menuTargets[0].Ticket)}\"" : "Start new session";
             delete.Text = count == 1 ? "Delete" : $"Delete {count} entries";
+            delete.ShortcutKeyDisplayString = menuFromCalendar ? null : "Del";
         };
         return menu;
 
@@ -557,17 +773,15 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// Right-click → Start new session: fill in that row's ticket and rate and start a fresh clock
-    /// at 0. Unlike double-click, saving adds a new entry and leaves the old one as it was.
+    /// Start new session: fill in that entry's ticket and rate and start a fresh clock at 0.
+    /// Unlike continuing, saving adds a new entry and leaves the old one as it was.
     /// </summary>
-    void StartNewFromSelected()
+    void StartNewFrom(TimeEntry e)
     {
-        if (log.SelectedItems.Count != 1 || log.SelectedItems[0].Tag is not TimeEntry e) return;
-
         if (HasSession)
         {
             var answer = MessageBox.Show(
-                $"You're timing \"{ticketBox.Text.Trim()}\" ({Format(Elapsed)}).\n\n" +
+                $"You're timing \"{tagPicker.Value}\" ({Format(Elapsed)}).\n\n" +
                 $"Save that time and start a new session for \"{e.Ticket}\"?",
                 Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
             if (answer != DialogResult.OK) return;
@@ -575,14 +789,15 @@ public class MainForm : Form
             if (HasSession) return; // save was blocked (bad ticket name or rate)
         }
 
-        ticketBox.Text = e.Ticket;
+        tagPicker.Value = e.Ticket;
         rateBox.Text = e.HourlyRate.ToString("0.00");
         ToggleRunning();
     }
 
-    void DeleteSelected()
+    void DeleteSelected() => DeleteEntries(log.SelectedItems.Cast<ListViewItem>().Select(i => i.Tag).OfType<TimeEntry>().ToList());
+
+    void DeleteEntries(List<TimeEntry> picked)
     {
-        var picked = log.SelectedItems.Cast<ListViewItem>().Select(i => (TimeEntry)i.Tag!).ToList();
         if (picked.Count == 0) return;
         if (continuing != null && picked.Contains(continuing))
         {
@@ -615,7 +830,7 @@ public class MainForm : Form
 
     void Persist()
     {
-        store.LastTicket = ticketBox.Text.Trim();
+        store.LastTicket = tagPicker.Value;
         if (TryGetRate(out var rate)) store.LastRate = rate;
         try { store.Save(); }
         catch (Exception ex)
@@ -628,7 +843,7 @@ public class MainForm : Form
     {
         if (HasSession)
         {
-            var answer = MessageBox.Show($"You have {Format(UnsavedTime)} not saved on \"{ticketBox.Text.Trim()}\". Save it before closing?",
+            var answer = MessageBox.Show($"You have {Format(UnsavedTime)} not saved on \"{tagPicker.Value}\". Save it before closing?",
                 Text, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
             if (answer == DialogResult.Cancel) { e.Cancel = true; return; }
             if (answer == DialogResult.Yes) SaveSession();

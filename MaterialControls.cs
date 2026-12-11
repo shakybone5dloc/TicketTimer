@@ -171,6 +171,54 @@ public class Card : Panel
     }
 }
 
+/// <summary>A small card showing one total: a title, the time, and the money.</summary>
+public class StatChip : Control
+{
+    string title = "", value = "", detail = "";
+    Font? valueFont, titleFont;
+
+    public StatChip()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+    }
+
+    [DefaultValue("")] public string Title { get => title; set { if (title != value) { title = value; Invalidate(); } } }
+    [DefaultValue("")] public string Value { get => value; set { if (this.value != value) { this.value = value; Invalidate(); } } }
+    [DefaultValue("")] public string Detail { get => detail; set { if (detail != value) { detail = value; Invalidate(); } } }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var p = Theme.Current;
+        var g = e.Graphics;
+        g.Clear(Parent?.BackColor ?? p.Background);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var path = Theme.RoundedRect(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 10))
+        {
+            using (var brush = new SolidBrush(p.SurfaceVariant)) g.FillPath(brush, path);
+        }
+        titleFont ??= new Font(Font.FontFamily, Font.Size * 0.8f);
+        valueFont ??= new Font("Segoe UI Semibold", Font.Size);
+        var pad = 10;
+        var titleH = titleFont.Height;
+        TextRenderer.DrawText(g, title, titleFont, new Rectangle(pad, 6, Width - 2 * pad, titleH), p.Muted, p.SurfaceVariant,
+            TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        var line = new Rectangle(pad, 6 + titleH, Width - 2 * pad, Height - 6 - titleH - 4);
+        var valueSize = TextRenderer.MeasureText(value, valueFont);
+        TextRenderer.DrawText(g, value, valueFont, line, p.OnSurface, p.SurfaceVariant,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        var detailRect = new Rectangle(line.X + valueSize.Width, line.Y, Math.Max(0, line.Width - valueSize.Width), line.Height);
+        TextRenderer.DrawText(g, detail, titleFont, detailRect, p.Success, p.SurfaceVariant,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.Right | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { valueFont?.Dispose(); titleFont?.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
+
 /// <summary>A details ListView drawn with theme colors, taller rows and a fill-width column.</summary>
 public class ThemedListView : ListView
 {
@@ -281,6 +329,10 @@ public class ThemedListView : ListView
         g.DrawLine(pen, bounds.Left, bounds.Bottom - 1, bounds.Right, bounds.Bottom - 1);
     }
 
+    /// <summary>Optional colored dot drawn before a cell's text (used for tag colors).</summary>
+    [Browsable(false), DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Func<ListViewItem, int, Color?>? CellMarker { get; set; }
+
     void DrawCell(Graphics g, ListViewItem item, int column, Rectangle bounds)
     {
         if (column >= item.SubItems.Count || column >= Columns.Count) return;
@@ -288,6 +340,15 @@ public class ThemedListView : ListView
         var back = item.Selected ? p.PrimaryContainer : p.Surface;
         var fore = item.Selected ? p.OnPrimaryContainer : p.OnSurface;
         var text = new Rectangle(bounds.X, bounds.Y, bounds.Width, bounds.Height - 1);
+        if (CellMarker?.Invoke(item, column) is { } marker)
+        {
+            var d = Font.Height * 0.55f;
+            var mode = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var brush = new SolidBrush(marker)) g.FillEllipse(brush, bounds.X + 9, bounds.Y + (bounds.Height - d) / 2, d, d);
+            g.SmoothingMode = mode;
+            text = new Rectangle(text.X + (int)d + 7, text.Y, Math.Max(0, text.Width - (int)d - 7), text.Height);
+        }
         TextRenderer.DrawText(g, item.SubItems[column].Text, Font, Inset(text), fore, back, Align(Columns[column].TextAlign));
     }
 
