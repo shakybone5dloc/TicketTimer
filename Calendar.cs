@@ -599,7 +599,7 @@ public class CalendarView : Control
             text = day.ToString("dddd, MMM d");
             text += byTag.Count == 0 ? "\nNothing logged"
                 : "\n" + string.Join("\n", byTag.Select(t => $"{t.Tag}: {Periods.Short(t.Time)}  ·  {Periods.Money(t.Earned)}"));
-            text += "\nDouble-click to open the day";
+            text += "\nClick to open the day";
         }
         Cursor = block != null || DayAt(e.Location) != null ? Cursors.Hand : Cursors.Default;
         if (text == tipText) return;
@@ -617,24 +617,27 @@ public class CalendarView : Control
             EntryMenuRequested?.Invoke(entry, PointToScreen(e.Location));
             return;
         }
-        if (e.Button == MouseButtons.Left && BlockAt(e.Location) == null && DayAt(e.Location) is { } day && mode != CalendarMode.Day)
+        // Clicking a day in Week or Month opens it in Day view. A block in Week view is left
+        // alone, so it can still be double-clicked to continue its entry.
+        if (e.Button == MouseButtons.Left && mode != CalendarMode.Day && BlockAt(e.Location) == null && DayAt(e.Location) is { } day)
+        {
             FocusDate = day;
+            Mode = CalendarMode.Day;
+            openedDayAt = Environment.TickCount64;
+        }
     }
+
+    long openedDayAt;
 
     protected override void OnMouseDoubleClick(MouseEventArgs e)
     {
         base.OnMouseDoubleClick(e);
         if (e.Button != MouseButtons.Left) return;
+        // The second click of a double-click that just opened a day lands on the Day view: ignore it,
+        // so it can't continue whatever entry happens to be drawn under the mouse there.
+        if (Environment.TickCount64 - openedDayAt <= SystemInformation.DoubleClickTime) return;
         if (BlockAt(e.Location) is { Entry: { } entry, Live: false })
-        {
             EntryActivated?.Invoke(entry);
-            return;
-        }
-        if (DayAt(e.Location) is { } day)
-        {
-            FocusDate = day;
-            Mode = CalendarMode.Day;
-        }
     }
 
     protected override bool IsInputKey(Keys keyData) =>

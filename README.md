@@ -10,6 +10,7 @@ A small, free Windows app for tracking how long you spend on each ticket and wha
   - **Day:** a 24-hour clock ring showing when you worked, colored by tag, with time per tag and each session.
   - **Week:** a time grid with a colored block for each stretch of work, Sunday to Saturday.
   - **Month:** a heat map where busier days are tinted stronger, with a strip of tag colors on each day and a total for each week.
+  - Click a day in Week or Month to open it in Day view.
 - **Totals:** time and earnings for the day, the week (Sunday to Saturday), the calendar month and all time. In the calendar they follow the day you select.
 - **Export** everything to CSV.
 - **Continue where you left off:** double-click a logged entry (in the list or the calendar) to keep timing it from its saved time. Saving updates that entry. Or right-click it and choose **Start new session** to start a fresh clock with the same ticket and rate.
